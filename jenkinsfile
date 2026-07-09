@@ -1,0 +1,119 @@
+pipeline {
+    agent any
+
+    environment {
+        SONAR_HOME = tool "sonar"
+        GIT_REPO_NAME = "DevOps-Project-Swiggy"
+        GIT_USER_NAME = "mdasad1270"
+    }
+
+    stages {
+
+        stage("Clean Workspace") {
+            steps {
+                cleanWs()
+                echo "Workspace cleaned."
+            }
+        }
+
+        stage("Code Checkout") {
+            steps {
+                git branch: "master",
+                    url: "https://github.com/mdasad1270/DevOps-Project-Swiggy.git"
+            }
+        }
+
+        stage("SonarQube Analysis") {
+            steps {
+                withSonarQubeEnv("sonar") {
+                    sh """
+                    ${SONAR_HOME}/bin/sonar-scanner \
+                    -Dsonar.projectName=swiggy \
+                    -Dsonar.projectKey=swiggy
+                    """
+                }
+            }
+        }
+
+        stage("Quality Gate") {
+            steps {
+                waitForQualityGate abortPipeline: false, credentialsId: "Sonar"
+            }
+        }
+
+        stage("Trivy File System Scan") {
+            steps {
+                sh "trivy fs . > trivyfs.txt"
+            }
+        }
+
+        stage("Docker Build") {
+            steps {
+                sh "docker build -t swiggy-app-img:latest ."
+            }
+        }
+
+        stage("Push Image to Docker Hub") {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: "docker",
+                        usernameVariable: "DOCKER_USER",
+                        passwordVariable: "DOCKER_PASS"
+                    )
+                ]) {
+                    sh """
+                    echo \$DOCKER_PASS | docker login -u \$DOCKER_USER --password-stdin
+
+                    docker tag swiggy-app-img:latest \$DOCKER_USER/swiggy-app-img:${BUILD_NUMBER}
+
+                    docker push \$DOCKER_USER/swiggy-app-img:${BUILD_NUMBER}
+                    """
+                }
+            }
+        }
+
+        stage("Trivy Image Scan") {
+            steps {
+                sh "trivy image asadkhan03/swiggy-app-img:${BUILD_NUMBER} > trivy.txt"
+            }
+        }
+
+        stage("Update Image Tag") {
+            steps {
+                withCredentials([string(credentialsId: 'github', variable: 'GITHUB_TOKEN')]) {
+
+                    sh """
+                    git config user.email "asadkhan@gmail.com"
+                    git config user.name "Asad Khan"
+
+                    sed -i 's|image: asadkhan03/swiggy-app-img:.*|image: asadkhan03/swiggy-app-img:${BUILD_NUMBER}|g' ArgoCD/deployment.yml
+
+                    git add ArgoCD/deployment.yml
+
+                    if ! git diff --cached --quiet; then
+                        git commit -m "Update deployment image to version ${BUILD_NUMBER}"
+                        git push https://${GIT_USER_NAME}:${GITHUB_TOKEN}@github.com/${GIT_USER_NAME}/${GIT_REPO_NAME}.git HEAD:master
+                    else
+                        echo "No changes to commit."
+                    fi
+                    """
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            echo "Pipeline execution completed."
+        }
+
+        success {
+            echo "Pipeline executed successfully."
+        }
+
+        failure {
+            echo "Pipeline failed."
+        }
+    }
+}
